@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "lucky-caldron-lw2pc",
+    "production": "lucky-caldron-lw2pc"
+  }
+}

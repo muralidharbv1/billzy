@@ -1,0 +1,533 @@
+rules_version = '2';
+
+// Assumed Data Model (Multi-Shop Isolated):
+//   - users/{userId}: uid, role ('shopkeeper'|'customer'), displayName, shopId (optional, immutable), phone (optional, 10-15 digits, display/prefill only), createdAt, updatedAt
+//   - shops/{shopId}: storefront fields + isOpen (bool), statusUpdatedAt, membershipFee, membershipBonusPoints, pointsPer100Spent, pointValue, ownerUid (immutable), createdAt (immutable), updatedAt
+//   - shops/{shopId}/products/{productId}: name, sku, category, unit, price, stock, lowStockThreshold, updatedAt
+//   - shops/{shopId}/productCosts/{productId}: productId (== doc ID, immutable), costPrice, updatedAt
+//   - shops/{shopId}/customers/{phone}: core billing totals + optional membershipStatus, membershipPaidAmount, membershipActivatedAt, membershipBonusGranted, rewardPoints, kycDocType, kycMaskedId, kycVerified, phoneVerified
+//   - shops/{shopId}/bills/{billId}: bill totals + optional itemDiscountTotal, pointsRedeemed, pointsDiscount, pointsEarned
+//   - shops/{shopId}/ledgerEntries/{entryId}, requests/{requestId}, linkRequests/{userId}, orders/{orderId}
+//   - shops/{shopId}/membershipRequests/{userId}: shopId, customerUid, customerEmail (lowercase), customerName, phone (10-15 digits), docType ('aadhaar'|'pan'), maskedId, feeAmount, bonusPoints, verificationCode, phoneConfirmed, status ('pending'|'approved'|'declined'), createdAt, updatedAt
+//   - shops/{shopId}/kycProofs/{userId}: customerUid, shopId, docType ('aadhaar'|'pan'), maskedId, imageDataUrl (compressed <= 450k chars), createdAt
+//
+// Access Matrix:
+//   - membershipRequests/{userId}: get: shop owner OR owning userId; list: shop owner only; create: verified customer creating own pending request; update: shop owner only (valid transitions, immutable identity fields); delete: shop owner OR owning userId when pending/declined
+//   - kycProofs/{userId}: get: shop owner OR owning userId; list: shop owner only; create: verified customer creating own proof; update: denied (immutable); delete: shop owner OR owning userId
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isShopOwner(shopId) {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/shops/$(shopId))
+        && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isVerifiedCustomerOwner() {
+      return isAuthenticated()
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0
+        && (
+          request.auth.token.email_verified == true
+          || request.auth.token.email.lower().matches('^[0-9]{10,15}@phone\\.billzy\\.app$')
+        )
+        && 'customerEmail' in resource.data
+        && resource.data.customerEmail is string
+        && resource.data.customerEmail.size() > 3
+        && resource.data.customerEmail == request.auth.token.email.lower();
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmailField(value) {
+      return value is string
+        && value.size() > 3
+        && value.size() <= 254
+        && value == value.lower()
+        && value.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function isValidPhoneDigits(value) {
+      return value is string && value.matches('^[0-9]{10,15}$');
+    }
+
+    function isValidShop(data) {
+      return data.keys().hasAll(['name', 'defaultGstPercent', 'printFormat', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'tagline', 'address', 'phone', 'gstin', 'defaultGstPercent', 'printFormat', 'receiptFooter', 'isOpen', 'statusUpdatedAt', 'membershipFee', 'membershipBonusPoints', 'pointsPer100Spent', 'pointValue', 'upiId', 'paymentQrDataUrl', 'ownerUid', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 140))
+        && (!('address' in data) || (data.address is string && data.address.size() <= 200))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 30))
+        && (!('gstin' in data) || (data.gstin is string && data.gstin.size() <= 30))
+        && data.defaultGstPercent is number && data.defaultGstPercent >= 0 && data.defaultGstPercent <= 28
+        && data.printFormat is string && data.printFormat in ['80mm', '58mm', 'a4']
+        && (!('receiptFooter' in data) || (data.receiptFooter is string && data.receiptFooter.size() <= 200))
+        && (!('isOpen' in data) || data.isOpen is bool)
+        && (!('statusUpdatedAt' in data) || (data.statusUpdatedAt is string && data.statusUpdatedAt.size() <= 40))
+        && (!('membershipFee' in data) || (data.membershipFee is number && data.membershipFee > 0 && data.membershipFee <= 100000))
+        && (!('membershipBonusPoints' in data) || (data.membershipBonusPoints is int && data.membershipBonusPoints >= 0 && data.membershipBonusPoints <= 100000))
+        && (!('pointsPer100Spent' in data) || (data.pointsPer100Spent is number && data.pointsPer100Spent >= 0 && data.pointsPer100Spent <= 100))
+        && (!('pointValue' in data) || (data.pointValue is number && data.pointValue > 0 && data.pointValue <= 100))
+        && (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 100))
+        && (!('paymentQrDataUrl' in data) || (data.paymentQrDataUrl is string && data.paymentQrDataUrl.size() > 50 && data.paymentQrDataUrl.size() <= 300000 && data.paymentQrDataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$')))
+        && data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 128
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['name', 'sku', 'category', 'unit', 'price', 'stock', 'lowStockThreshold', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'sku', 'category', 'unit', 'price', 'stock', 'lowStockThreshold', 'updatedAt'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 140
+        && data.sku is string && data.sku.size() <= 40
+        && data.category is string && data.category.size() <= 60
+        && data.unit is string && data.unit.size() <= 30
+        && data.price is number && data.price >= 0
+        && data.stock is number && data.stock >= 0
+        && data.lowStockThreshold is number && data.lowStockThreshold >= 0
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidProductCost(data) {
+      return data.keys().hasAll(['productId', 'costPrice', 'updatedAt'])
+        && data.keys().hasOnly(['productId', 'costPrice', 'updatedAt'])
+        && data.productId is string && data.productId.size() > 0 && data.productId.size() <= 80
+        && data.costPrice is number && data.costPrice >= 0
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['phone', 'name', 'totalBilled', 'totalPaid', 'balanceDue', 'visitCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['phone', 'name', 'customerEmail', 'totalBilled', 'totalPaid', 'balanceDue', 'visitCount', 'membershipStatus', 'membershipPaidAmount', 'membershipActivatedAt', 'membershipBonusGranted', 'rewardPoints', 'kycDocType', 'kycMaskedId', 'kycVerified', 'phoneVerified', 'createdAt', 'updatedAt'])
+        && isValidPhoneDigits(data.phone)
+        && data.name is string && data.name.size() <= 100
+        && (!('customerEmail' in data) || isValidEmailField(data.customerEmail))
+        && data.totalBilled is number && data.totalBilled >= 0
+        && data.totalPaid is number && data.totalPaid >= 0
+        && data.balanceDue is number && data.balanceDue >= 0
+        && data.visitCount is int && data.visitCount >= 0
+        && (!('membershipStatus' in data) || (data.membershipStatus is string && data.membershipStatus in ['none', 'pending', 'active', 'declined']))
+        && (!('membershipPaidAmount' in data) || (data.membershipPaidAmount is number && data.membershipPaidAmount >= 0))
+        && (!('membershipActivatedAt' in data) || (data.membershipActivatedAt is string && data.membershipActivatedAt.size() <= 40))
+        && (!('membershipBonusGranted' in data) || data.membershipBonusGranted is bool)
+        && (!('rewardPoints' in data) || (data.rewardPoints is int && data.rewardPoints >= 0))
+        && (!('kycDocType' in data) || (data.kycDocType is string && data.kycDocType in ['aadhaar', 'pan']))
+        && (!('kycMaskedId' in data) || (data.kycMaskedId is string && data.kycMaskedId.size() <= 30))
+        && (!('kycVerified' in data) || data.kycVerified is bool)
+        && (!('phoneVerified' in data) || data.phoneVerified is bool)
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidBill(data) {
+      return data.keys().hasAll(['billNumber', 'items', 'subtotal', 'grandTotal', 'amountPaid', 'creditAdded', 'settlementType', 'status', 'createdAt'])
+        && data.keys().hasOnly(['billNumber', 'customerPhone', 'customerName', 'customerEmail', 'items', 'subtotal', 'itemDiscountTotal', 'discountType', 'discountValue', 'discountAmount', 'pointsRedeemed', 'pointsDiscount', 'pointsEarned', 'gstEnabled', 'gstPercent', 'gstAmount', 'grandTotal', 'amountPaid', 'creditAdded', 'settlementType', 'customerNote', 'status', 'createdAt'])
+        && data.billNumber is string && data.billNumber.size() > 0 && data.billNumber.size() <= 40
+        && (!('customerPhone' in data) || isValidPhoneDigits(data.customerPhone))
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100))
+        && (!('customerEmail' in data) || isValidEmailField(data.customerEmail))
+        && data.items is list && data.items.size() > 0 && data.items.size() <= 200
+        && data.subtotal is number && data.subtotal >= 0
+        && (!('itemDiscountTotal' in data) || (data.itemDiscountTotal is number && data.itemDiscountTotal >= 0))
+        && (!('discountType' in data) || (data.discountType is string && data.discountType in ['percent', 'flat']))
+        && (!('discountValue' in data) || (data.discountValue is number && data.discountValue >= 0))
+        && (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0))
+        && (!('pointsRedeemed' in data) || (data.pointsRedeemed is int && data.pointsRedeemed >= 0))
+        && (!('pointsDiscount' in data) || (data.pointsDiscount is number && data.pointsDiscount >= 0))
+        && (!('pointsEarned' in data) || (data.pointsEarned is int && data.pointsEarned >= 0))
+        && (!('gstEnabled' in data) || data.gstEnabled is bool)
+        && (!('gstPercent' in data) || (data.gstPercent is number && data.gstPercent >= 0 && data.gstPercent <= 28))
+        && (!('gstAmount' in data) || (data.gstAmount is number && data.gstAmount >= 0))
+        && data.grandTotal is number && data.grandTotal >= 0
+        && data.amountPaid is number && data.amountPaid >= 0
+        && data.creditAdded is number && data.creditAdded >= 0
+        && data.settlementType is string && data.settlementType in ['paid', 'credit', 'partial']
+        && data.status is string && data.status in ['completed', 'voided']
+        && (!('customerNote' in data) || (data.customerNote is string && data.customerNote.size() <= 200))
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll(['customerPhone', 'customerName', 'type', 'amount', 'balanceAfter', 'createdAt'])
+        && data.keys().hasOnly(['customerPhone', 'customerName', 'customerEmail', 'type', 'amount', 'balanceAfter', 'billNumber', 'note', 'createdAt'])
+        && isValidPhoneDigits(data.customerPhone)
+        && data.customerName is string && data.customerName.size() <= 100
+        && (!('customerEmail' in data) || isValidEmailField(data.customerEmail))
+        && data.type is string && data.type in ['bill_credit', 'payment', 'void_reversal']
+        && data.amount is number && data.amount >= 0
+        && data.balanceAfter is number && data.balanceAfter >= 0
+        && (!('billNumber' in data) || (data.billNumber is string && data.billNumber.size() <= 40))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 200))
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidRequest(data) {
+      return data.keys().hasAll(['productName', 'demandCount', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['productName', 'variantOrBrand', 'requestedQty', 'customerPhone', 'customerName', 'customerEmail', 'customerNote', 'demandCount', 'status', 'notifiedAt', 'createdAt', 'updatedAt'])
+        && data.productName is string && data.productName.size() > 0 && data.productName.size() <= 140
+        && (!('variantOrBrand' in data) || (data.variantOrBrand is string && data.variantOrBrand.size() <= 100))
+        && (!('requestedQty' in data) || (data.requestedQty is string && data.requestedQty.size() <= 40))
+        && (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 20))
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100))
+        && (!('customerEmail' in data) || isValidEmailField(data.customerEmail))
+        && (!('customerNote' in data) || (data.customerNote is string && data.customerNote.size() <= 200))
+        && data.demandCount is int && data.demandCount >= 1
+        && data.status is string && data.status in ['pending', 'ordered', 'arrived', 'stocked']
+        && (!('notifiedAt' in data) || (data.notifiedAt is string && data.notifiedAt.size() <= 40))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isShopkeeperAccount() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'shopkeeper';
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'role', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'role', 'displayName', 'shopId', 'phone', 'visitedShopIds', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128
+        && data.role is string && data.role in ['shopkeeper', 'customer']
+        && data.displayName is string && data.displayName.size() <= 100
+        && (!('shopId' in data) || (data.shopId is string && data.shopId.size() <= 80))
+        && (!('phone' in data) || isValidPhoneDigits(data.phone))
+        && (!('visitedShopIds' in data) || (data.visitedShopIds is list && data.visitedShopIds.size() <= 100))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidLinkRequest(data) {
+      return data.keys().hasAll(['customerUid', 'customerEmail', 'customerName', 'phone', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['customerUid', 'customerEmail', 'customerName', 'phone', 'status', 'createdAt', 'updatedAt'])
+        && data.customerUid is string && data.customerUid.size() > 0 && data.customerUid.size() <= 128
+        && isValidEmailField(data.customerEmail)
+        && data.customerName is string && data.customerName.size() <= 100
+        && isValidPhoneDigits(data.phone)
+        && data.status is string && data.status in ['pending', 'approved', 'declined']
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidMembershipRequest(data) {
+      return data.keys().hasAll(['shopId', 'customerUid', 'customerEmail', 'customerName', 'phone', 'docType', 'maskedId', 'feeAmount', 'bonusPoints', 'verificationCode', 'phoneConfirmed', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['shopId', 'customerUid', 'customerEmail', 'customerName', 'phone', 'docType', 'maskedId', 'feeAmount', 'bonusPoints', 'verificationCode', 'phoneConfirmed', 'status', 'createdAt', 'updatedAt'])
+        && data.shopId is string && data.shopId.size() > 0 && data.shopId.size() <= 80
+        && data.customerUid is string && data.customerUid.size() > 0 && data.customerUid.size() <= 128
+        && isValidEmailField(data.customerEmail)
+        && data.customerName is string && data.customerName.size() <= 100
+        && isValidPhoneDigits(data.phone)
+        && data.docType is string && data.docType in ['aadhaar', 'pan']
+        && data.maskedId is string && data.maskedId.size() >= 4 && data.maskedId.size() <= 30
+        && data.feeAmount is number && data.feeAmount > 0 && data.feeAmount <= 100000
+        && data.bonusPoints is int && data.bonusPoints >= 0 && data.bonusPoints <= 100000
+        && data.verificationCode is string && data.verificationCode.matches('^[0-9]{6}$')
+        && data.phoneConfirmed is bool
+        && data.status is string && data.status in ['pending', 'approved', 'declined']
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidKycProof(data) {
+      return data.keys().hasAll(['customerUid', 'shopId', 'docType', 'maskedId', 'imageDataUrl', 'createdAt'])
+        && data.keys().hasOnly(['customerUid', 'shopId', 'docType', 'maskedId', 'imageDataUrl', 'createdAt'])
+        && data.customerUid is string && data.customerUid.size() > 0 && data.customerUid.size() <= 128
+        && data.shopId is string && data.shopId.size() > 0 && data.shopId.size() <= 80
+        && data.docType is string && data.docType in ['aadhaar', 'pan']
+        && data.maskedId is string && data.maskedId.size() >= 4 && data.maskedId.size() <= 30
+        && data.imageDataUrl is string && data.imageDataUrl.size() > 50 && data.imageDataUrl.size() <= 450000
+        && data.imageDataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        && data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidOrderItem(item) {
+      return item is map
+        && item.keys().hasAll(['productId', 'name', 'sku', 'unit', 'price', 'qty', 'total'])
+        && item.keys().hasOnly(['productId', 'name', 'sku', 'unit', 'price', 'qty', 'total'])
+        && item.productId is string && item.productId.size() > 0 && item.productId.size() <= 80
+        && item.name is string && item.name.size() > 0 && item.name.size() <= 140
+        && item.sku is string && item.sku.size() <= 40
+        && item.unit is string && item.unit.size() <= 30
+        && item.price is number && item.price >= 0 && item.price <= 1000000
+        && item.qty is int && item.qty >= 1 && item.qty <= 999
+        && item.total is number && item.total >= 0 && item.total <= 10000000;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['orderNumber', 'shopId', 'customerUid', 'customerEmail', 'customerName', 'customerPhone', 'items', 'estimatedTotal', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orderNumber', 'shopId', 'customerUid', 'customerEmail', 'customerName', 'customerPhone', 'items', 'estimatedTotal', 'note', 'status', 'billNumber', 'createdAt', 'updatedAt'])
+        && data.orderNumber is string && data.orderNumber.size() > 0 && data.orderNumber.size() <= 40
+        && data.shopId is string && data.shopId.size() > 0 && data.shopId.size() <= 80
+        && data.customerUid is string && data.customerUid.size() > 0 && data.customerUid.size() <= 128
+        && isValidEmailField(data.customerEmail)
+        && data.customerName is string && data.customerName.size() <= 100
+        && isValidPhoneDigits(data.customerPhone)
+        && data.items is list && data.items.size() > 0 && data.items.size() <= 50
+        && isValidOrderItem(data.items[0])
+        && isValidOrderItem(data.items[data.items.size() - 1])
+        && data.estimatedTotal is number && data.estimatedTotal >= 0 && data.estimatedTotal <= 10000000
+        && (!('note' in data) || (data.note is string && data.note.size() <= 200))
+        && (!('billNumber' in data) || (data.billNumber is string && data.billNumber.size() <= 40))
+        && data.status is string && data.status in ['pending', 'preparing', 'ready', 'completed', 'cancelled']
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && (
+          !('shopId' in request.resource.data)
+          || (
+            request.resource.data.role == 'shopkeeper'
+            && request.auth.uid.size() >= 10
+            && request.resource.data.shopId == 'shop-' + request.auth.uid[0:10]
+          )
+        )
+        && isValidUser(request.resource.data);
+      allow update: if isOwner(userId)
+        && isValidUser(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'role', 'shopId', 'createdAt']);
+      allow delete: if false;
+    }
+
+    match /{path=**}/customers/{phone} {
+      allow get, list: if isVerifiedCustomerOwner();
+    }
+
+    match /{path=**}/bills/{billId} {
+      allow get, list: if isVerifiedCustomerOwner();
+    }
+
+    match /{path=**}/ledgerEntries/{entryId} {
+      allow get, list: if isVerifiedCustomerOwner();
+    }
+
+    match /{path=**}/orders/{orderId} {
+      allow get, list: if isAuthenticated() && resource.data.customerUid == request.auth.uid;
+    }
+
+    match /shops/{shopId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isShopkeeperAccount()
+        && request.auth.uid.size() >= 10
+        && shopId == 'shop-' + request.auth.uid[0:10]
+        && request.resource.data.ownerUid == request.auth.uid
+        && isValidShop(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerUid == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerUid', 'createdAt'])
+        && isValidShop(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.ownerUid == request.auth.uid;
+
+      match /products/{productId} {
+        allow get, list: if isAuthenticated();
+        allow create, update: if isShopOwner(shopId) && isValidProduct(request.resource.data);
+        allow delete: if isShopOwner(shopId);
+      }
+
+      match /productCosts/{productId} {
+        allow get, list, delete: if isShopOwner(shopId);
+        allow create: if isShopOwner(shopId)
+          && isValidProductCost(request.resource.data)
+          && request.resource.data.productId == productId;
+        allow update: if isShopOwner(shopId)
+          && isValidProductCost(request.resource.data)
+          && areImmutableFieldsUnchanged(['productId']);
+      }
+
+      match /customers/{phone} {
+        allow get, list: if isShopOwner(shopId) || isVerifiedCustomerOwner();
+        allow create: if isShopOwner(shopId)
+          && isValidCustomer(request.resource.data)
+          && request.resource.data.phone == phone;
+        allow update: if isShopOwner(shopId)
+          && isValidCustomer(request.resource.data)
+          && areImmutableFieldsUnchanged(['phone', 'createdAt']);
+        allow delete: if isShopOwner(shopId);
+      }
+
+      match /bills/{billId} {
+        allow get, list: if isShopOwner(shopId) || isVerifiedCustomerOwner();
+        allow create: if isShopOwner(shopId) && isValidBill(request.resource.data);
+        allow update: if isShopOwner(shopId)
+          && isValidBill(request.resource.data)
+          && areImmutableFieldsUnchanged(['billNumber', 'createdAt']);
+        allow delete: if isShopOwner(shopId);
+      }
+
+      match /ledgerEntries/{entryId} {
+        allow get, list: if isShopOwner(shopId) || isVerifiedCustomerOwner();
+        allow create: if isShopOwner(shopId) && isValidLedgerEntry(request.resource.data);
+        allow update: if isShopOwner(shopId)
+          && isValidLedgerEntry(request.resource.data)
+          && areImmutableFieldsUnchanged(['customerPhone', 'createdAt']);
+        allow delete: if isShopOwner(shopId);
+      }
+
+      match /requests/{requestId} {
+        allow get, list: if isShopOwner(shopId) || isVerifiedCustomerOwner();
+        allow create: if isShopOwner(shopId) && isValidRequest(request.resource.data);
+        allow update: if isShopOwner(shopId)
+          && isValidRequest(request.resource.data)
+          && areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isShopOwner(shopId);
+      }
+
+      match /linkRequests/{userId} {
+        allow get: if isShopOwner(shopId) || isOwner(userId);
+        allow list: if isShopOwner(shopId);
+        allow create: if isOwner(userId)
+          && exists(/databases/$(database)/documents/shops/$(shopId))
+          && 'email' in request.auth.token
+          && request.auth.token.email is string
+          && request.auth.token.email.size() > 0
+          && (
+            request.auth.token.email_verified == true
+            || request.auth.token.email.lower() == request.resource.data.phone + '@phone.billzy.app'
+          )
+          && request.resource.data.customerUid == request.auth.uid
+          && request.resource.data.customerEmail == request.auth.token.email.lower()
+          && request.resource.data.status == 'pending'
+          && isValidLinkRequest(request.resource.data);
+        allow update: if isShopOwner(shopId)
+          && isValidLinkRequest(request.resource.data)
+          && areImmutableFieldsUnchanged(['customerUid', 'customerEmail', 'customerName', 'phone', 'createdAt'])
+          && (
+            (resource.data.status == 'pending' && request.resource.data.status in ['approved', 'declined'])
+            || (resource.data.status == 'approved' && request.resource.data.status == 'declined')
+          );
+        allow delete: if isShopOwner(shopId)
+          || (isOwner(userId) && resource.data.status in ['pending', 'declined']);
+      }
+
+      match /membershipRequests/{userId} {
+        allow get: if isShopOwner(shopId) || isOwner(userId);
+        allow list: if isShopOwner(shopId);
+        allow create: if isOwner(userId)
+          && exists(/databases/$(database)/documents/shops/$(shopId))
+          && 'email' in request.auth.token
+          && request.auth.token.email is string
+          && request.auth.token.email.size() > 0
+          && (
+            request.auth.token.email_verified == true
+            || request.auth.token.email.lower() == request.resource.data.phone + '@phone.billzy.app'
+          )
+          && request.resource.data.shopId == shopId
+          && request.resource.data.customerUid == request.auth.uid
+          && request.resource.data.customerEmail == request.auth.token.email.lower()
+          && request.resource.data.phoneConfirmed == false
+          && request.resource.data.status == 'pending'
+          && request.resource.data.feeAmount == get(/databases/$(database)/documents/shops/$(shopId)).data.get('membershipFee', 199)
+          && request.resource.data.bonusPoints == get(/databases/$(database)/documents/shops/$(shopId)).data.get('membershipBonusPoints', 100)
+          && exists(/databases/$(database)/documents/shops/$(shopId)/kycProofs/$(userId))
+          && get(/databases/$(database)/documents/shops/$(shopId)/kycProofs/$(userId)).data.docType == request.resource.data.docType
+          && get(/databases/$(database)/documents/shops/$(shopId)/kycProofs/$(userId)).data.maskedId == request.resource.data.maskedId
+          && isValidMembershipRequest(request.resource.data);
+        allow update: if isShopOwner(shopId)
+          && isValidMembershipRequest(request.resource.data)
+          && areImmutableFieldsUnchanged(['shopId', 'customerUid', 'customerEmail', 'customerName', 'phone', 'docType', 'maskedId', 'bonusPoints', 'verificationCode', 'createdAt'])
+          && (request.resource.data.status != 'approved' || request.resource.data.phoneConfirmed == true)
+          && (
+            (resource.data.status == 'pending' && request.resource.data.status in ['approved', 'declined'])
+            || (resource.data.status == 'approved' && request.resource.data.status == 'declined')
+          );
+        allow delete: if isShopOwner(shopId)
+          || (isOwner(userId) && resource.data.status in ['pending', 'declined']);
+      }
+
+      match /kycProofs/{userId} {
+        allow get: if isShopOwner(shopId) || isOwner(userId);
+        allow list: if isShopOwner(shopId);
+        allow create: if isValidKycProof(request.resource.data)
+          && exists(/databases/$(database)/documents/shops/$(shopId))
+          && request.resource.data.shopId == shopId
+          && (
+            (
+              isOwner(userId)
+              && 'email' in request.auth.token
+              && request.auth.token.email is string
+              && (
+                request.auth.token.email_verified == true
+                || request.auth.token.email.lower().matches('^[0-9]{10,15}@phone\\.billzy\\.app$')
+              )
+              && request.resource.data.customerUid == request.auth.uid
+              && (
+                !exists(/databases/$(database)/documents/shops/$(shopId)/membershipRequests/$(userId))
+                || get(/databases/$(database)/documents/shops/$(shopId)/membershipRequests/$(userId)).data.status in ['pending', 'declined']
+              )
+            )
+            || (
+              isShopOwner(shopId)
+              && request.resource.data.customerUid == userId
+              && userId.matches('^phone-[0-9]{10,15}$')
+            )
+          );
+        allow update: if false;
+        allow delete: if isShopOwner(shopId)
+          || (
+            isOwner(userId)
+            && (
+              !exists(/databases/$(database)/documents/shops/$(shopId)/membershipRequests/$(userId))
+              || get(/databases/$(database)/documents/shops/$(shopId)/membershipRequests/$(userId)).data.status in ['pending', 'declined']
+            )
+          );
+      }
+
+      match /orders/{orderId} {
+        allow get, list: if isShopOwner(shopId)
+          || (isAuthenticated() && resource.data.customerUid == request.auth.uid);
+        allow create: if isAuthenticated()
+          && exists(/databases/$(database)/documents/shops/$(shopId))
+          && 'email' in request.auth.token
+          && request.auth.token.email is string
+          && request.auth.token.email.size() > 0
+          && (
+            request.auth.token.email_verified == true
+            || request.auth.token.email.lower().matches('^[0-9]{10,15}@phone\\.billzy\\.app$')
+          )
+          && request.resource.data.shopId == shopId
+          && request.resource.data.customerUid == request.auth.uid
+          && request.resource.data.customerEmail == request.auth.token.email.lower()
+          && request.resource.data.status == 'pending'
+          && !('billNumber' in request.resource.data)
+          && isValidOrder(request.resource.data);
+        allow update: if (
+            isShopOwner(shopId)
+            && isValidOrder(request.resource.data)
+            && areImmutableFieldsUnchanged(['orderNumber', 'shopId', 'customerUid', 'customerEmail', 'customerName', 'customerPhone', 'items', 'estimatedTotal', 'note', 'createdAt'])
+            && (
+              (resource.data.status == 'pending' && request.resource.data.status in ['preparing', 'ready', 'cancelled'])
+              || (resource.data.status == 'preparing' && request.resource.data.status in ['ready', 'completed', 'cancelled'])
+              || (resource.data.status == 'ready' && request.resource.data.status in ['completed', 'cancelled'])
+            )
+            && (
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['billNumber'])
+              || request.resource.data.status == 'completed'
+            )
+          ) || (
+            isAuthenticated()
+            && resource.data.customerUid == request.auth.uid
+            && resource.data.status == 'pending'
+            && request.resource.data.status == 'cancelled'
+            && isValidOrder(request.resource.data)
+            && areImmutableFieldsUnchanged(['orderNumber', 'shopId', 'customerUid', 'customerEmail', 'customerName', 'customerPhone', 'items', 'estimatedTotal', 'note', 'billNumber', 'createdAt'])
+          );
+        allow delete: if isShopOwner(shopId);
+      }
+    }
+  }
+}

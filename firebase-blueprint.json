@@ -1,0 +1,137 @@
+{
+  "entities": {
+    "Product": {
+      "title": "Product",
+      "description": "Publicly visible shop catalog item (name, price, quantity only; no cost price or margins)",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 140 },
+        "sku": { "type": "string", "maxLength": 40 },
+        "category": { "type": "string", "maxLength": 60 },
+        "unit": { "type": "string", "maxLength": 30 },
+        "price": { "type": "number" },
+        "stock": { "type": "number" },
+        "lowStockThreshold": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["name", "sku", "category", "unit", "price", "stock", "lowStockThreshold", "updatedAt"]
+    },
+    "ProductCost": {
+      "title": "ProductCost",
+      "description": "Private shopkeeper-only cost price record",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 80 },
+        "costPrice": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["productId", "costPrice", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer profile keyed by normalized 10-digit phone number with running Udhaar/account balance",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "maxLength": 20 },
+        "name": { "type": "string", "maxLength": 100 },
+        "customerEmail": { "type": "string", "maxLength": 254 },
+        "totalBilled": { "type": "number" },
+        "totalPaid": { "type": "number" },
+        "balanceDue": { "type": "number" },
+        "visitCount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["phone", "name", "totalBilled", "totalPaid", "balanceDue", "visitCount", "createdAt", "updatedAt"]
+    },
+    "Bill": {
+      "title": "Bill",
+      "description": "Customer bill linked to phone number with paid/credit/partial settlement",
+      "type": "object",
+      "properties": {
+        "billNumber": { "type": "string", "maxLength": 40 },
+        "customerPhone": { "type": "string", "maxLength": 20 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerEmail": { "type": "string", "maxLength": 254 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discountType": { "type": "string", "maxLength": 16 },
+        "discountValue": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "gstEnabled": { "type": "boolean" },
+        "gstPercent": { "type": "number" },
+        "gstAmount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "creditAdded": { "type": "number" },
+        "settlementType": { "type": "string", "maxLength": 16 },
+        "customerNote": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["billNumber", "items", "subtotal", "grandTotal", "amountPaid", "creditAdded", "settlementType", "status", "createdAt"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Customer credit/payment ledger entry",
+      "type": "object",
+      "properties": {
+        "customerPhone": { "type": "string", "maxLength": 20 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerEmail": { "type": "string", "maxLength": 254 },
+        "type": { "type": "string", "maxLength": 20 },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "billNumber": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["customerPhone", "type", "amount", "balanceAfter", "createdAt"]
+    },
+    "UnavailableRequest": {
+      "title": "UnavailableRequest",
+      "description": "Unavailable item requested by customer with phone notification tracking",
+      "type": "object",
+      "properties": {
+        "productName": { "type": "string", "maxLength": 140 },
+        "variantOrBrand": { "type": "string", "maxLength": 100 },
+        "requestedQty": { "type": "string", "maxLength": 40 },
+        "customerPhone": { "type": "string", "maxLength": 20 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerEmail": { "type": "string", "maxLength": 254 },
+        "customerNote": { "type": "string", "maxLength": 200 },
+        "demandCount": { "type": "number" },
+        "status": { "type": "string", "maxLength": 20 },
+        "notifiedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["productName", "demandCount", "status", "createdAt", "updatedAt"]
+    },
+    "ShopSettings": {
+      "title": "ShopSettings",
+      "description": "Shop profile and receipt printing preferences",
+      "type": "object",
+      "properties": {
+        "shopName": { "type": "string", "maxLength": 100 },
+        "tagline": { "type": "string", "maxLength": 140 },
+        "address": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "gstin": { "type": "string", "maxLength": 30 },
+        "defaultGstPercent": { "type": "number" },
+        "printFormat": { "type": "string", "maxLength": 16 },
+        "receiptFooter": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["shopName", "defaultGstPercent", "printFormat"]
+    }
+  },
+  "firestore": {
+    "/products/{productId}": { "schema": "Product", "description": "Shop catalog visible to customers and shopkeeper" },
+    "/productCosts/{productId}": { "schema": "ProductCost", "description": "Shopkeeper-only cost prices" },
+    "/customers/{phone}": { "schema": "Customer", "description": "Customer profiles and Udhaar balances" },
+    "/bills/{billId}": { "schema": "Bill", "description": "Completed and voided bills" },
+    "/ledgerEntries/{entryId}": { "schema": "LedgerEntry", "description": "Customer credit and payment ledger" },
+    "/requests/{requestId}": { "schema": "UnavailableRequest", "description": "Unavailable item requests and arrival alerts" },
+    "/settings/{settingId}": { "schema": "ShopSettings", "description": "Shop settings" }
+  }
+}
